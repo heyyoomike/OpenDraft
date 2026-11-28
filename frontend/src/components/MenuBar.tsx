@@ -294,6 +294,7 @@ import type { Node as PMNode } from '@tiptap/pm/model';
 import { omitSceneTransaction, sceneOmittedAt } from '../editor/omitScene';
 import { elementLabel, elementDescription } from '../editor/elementLabels';
 import { useEditorSelector, useEditorTransactions } from '../hooks/useEditorTransactions';
+import { SUBMENU_SEP, isOnOpenTrail, submenuAfterClick } from '../utils/menuSubmenu';
 
 /** What Fade In carries beyond the text: Revision Mode's colour and marks,
  *  and how scenes are numbered. */
@@ -2816,17 +2817,20 @@ const MenuBar: React.FC<MenuBarProps> = ({
    * innermost one has to leave every ancestor open behind it. The separator is
    * a unit separator so no menu label can ever collide with it.
    */
-  const SUBMENU_SEP = '\u241F';
   const submenuPath = (parentPath: string, label: string) =>
     parentPath ? `${parentPath}${SUBMENU_SEP}${label}` : label;
   /** True when `path`'s submenu is on the open trail — itself or an ancestor
    *  of whatever is open. */
-  const isSubmenuOpen = (path: string) =>
-    openSubmenu === path || (openSubmenu != null && openSubmenu.startsWith(path + SUBMENU_SEP));
+  const isSubmenuOpen = (path: string) => isOnOpenTrail(openSubmenu, path);
+  /** The submenu the mouse opened by arriving on its row, until that row is
+   *  clicked: see submenuAfterClick. */
+  const hoverOpenedSubmenu = useRef<string | null>(null);
 
   // Mouse: hover switches submenu (desktop) — no pointerleave to avoid layout shift
   const handleSubmenuPointerEnter = (path: string, e: React.PointerEvent) => {
-    if (e.pointerType === 'mouse') setOpenSubmenu(path);
+    if (e.pointerType !== 'mouse') return;
+    hoverOpenedSubmenu.current = isSubmenuOpen(path) ? null : path;
+    setOpenSubmenu(path);
   };
   /** Hovering a plain row closes anything open *below* its own level, and
    *  leaves its ancestors alone — at depth 0 that is the old "close all". */
@@ -2838,9 +2842,7 @@ const MenuBar: React.FC<MenuBarProps> = ({
   const handleSubmenuTouchEnd = (parentPath: string, path: string, e: React.TouchEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    setOpenSubmenu((prev) => (prev === path || (prev != null && prev.startsWith(path + SUBMENU_SEP))
-      ? (parentPath || null)
-      : path));
+    setOpenSubmenu((prev) => submenuAfterClick(prev, path, parentPath, false));
   };
 
   /**
@@ -2944,9 +2946,9 @@ const MenuBar: React.FC<MenuBarProps> = ({
           onTouchEnd={(e) => handleSubmenuTouchEnd(parentPath, path, e)}
           onClick={(e) => {
             e.stopPropagation();
-            setOpenSubmenu((prev) => (prev === path || (prev != null && prev.startsWith(path + SUBMENU_SEP))
-              ? (parentPath || null)
-              : path));
+            const openedByHover = hoverOpenedSubmenu.current === path;
+            hoverOpenedSubmenu.current = null;
+            setOpenSubmenu((prev) => submenuAfterClick(prev, path, parentPath, openedByHover));
           }}
         >
           {item.icon && <span className="menu-dropdown-icon">{item.icon}</span>}
