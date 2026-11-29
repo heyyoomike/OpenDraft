@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "ts-node src/server.ts",
     "build": "tsc",
+    "test": "node -r ts-node/register --test \"test/*.test.ts\"",
     "start": "node dist/server.js"
   },
   "keywords": [],

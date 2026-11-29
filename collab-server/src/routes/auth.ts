@@ -446,7 +446,9 @@ router.post('/refresh', refreshLimiter, async (req, res) => {
     }
 
     liveStats.touchUser(result.userId);
-    await auditService.logEvent('token_refresh', result.userId, null, null, getClientIp(req));
+    await auditService.logEvent(
+      'token_refresh', result.userId, null, result.retried ? { retried: true } : null, getClientIp(req),
+    );
 
     res.json({
       accessToken: result.accessToken,
