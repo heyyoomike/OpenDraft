@@ -34,6 +34,9 @@ export interface RefreshTokenRow {
   revoked: number;
   created_at: string;
   device_id: string | null;
+  /** When a renewal spent this token. Null while live, and for tokens revoked
+   *  any other way. */
+  rotated_at: string | null;
 }
 
 export interface UserDeviceRow {
@@ -127,7 +130,8 @@ const SCHEMA_SQL = `
     expires_at TEXT NOT NULL,
     revoked INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
-    device_id TEXT
+    device_id TEXT,
+    rotated_at TEXT
   );
 
   CREATE TABLE IF NOT EXISTS user_devices (
@@ -240,6 +244,14 @@ export async function initDB(): Promise<DBAdapter> {
   // flow. Older rows simply have NULL device_id.
   try {
     await adapter.run('ALTER TABLE refresh_tokens ADD COLUMN device_id TEXT', []);
+  } catch {
+    // Column already exists — ignore
+  }
+
+  // Migration: add rotated_at to existing refresh_tokens tables, so a renewal
+  // whose reply was lost can be retried. Older rows have NULL: no retry.
+  try {
+    await adapter.run('ALTER TABLE refresh_tokens ADD COLUMN rotated_at TEXT', []);
   } catch {
     // Column already exists — ignore
   }

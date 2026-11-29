@@ -216,7 +216,7 @@ function renderCharts(){
    spark('Server RSS',['rssMb'],['#1a7f37'],' MB')+spark('Event-loop lag',['loopLagMs'],['#cf222e'],' ms')+
    spark('WebSocket connections',['ws'],['#2f6fed'],'')+spark('Requests / s',['rps'],['#d9a441'],'');
 }
-var REASONS={already_used_or_revoked:'Token already used or revoked — a refresh whose reply was lost, two devices sharing one token, or an admin/logout revoke',unknown_token:'Token not in the database — database reset/restored or session pruned',expired:'Refresh token older than the refresh lifetime',malformed_token:'Not a valid token — corrupted client storage',rate_limited:'Refresh blocked by the rate limit (many users behind one IP)',user_missing:'Account no longer exists',diagnosis_failed:'Could not be determined'};
+var REASONS={already_used_or_revoked:'Token already used or revoked — a refresh whose reply was lost and not retried within a minute, two devices sharing one token, or an admin/logout revoke',unknown_token:'Token not in the database — database reset/restored or session pruned',expired:'Refresh token older than the refresh lifetime',malformed_token:'Not a valid token — corrupted client storage',rate_limited:'Refresh blocked by the rate limit (many users behind one IP)',user_missing:'Account no longer exists',diagnosis_failed:'Could not be determined'};
 function table(head,rows,empty){if(!rows.length)return'<div class="card empty">'+esc(empty)+'</div>';
   return'<table><thead><tr>'+head.map(function(h){return'<th>'+esc(h)+'</th>'}).join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>'}
 function renderAuth(){

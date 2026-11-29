@@ -57,7 +57,7 @@ Files live in the Python backend, accounts in the collab server. On each account
 ## Reading the logout diagnostics
 | Reason | Likely cause |
 |---|---|
-| `already_used_or_revoked` | Refresh tokens are single-use. A reply lost on a flaky network, or two devices sharing a token, leaves the client holding a spent token |
+| `already_used_or_revoked` | Refresh tokens are single-use. A client that lost the reply to a renewal can retry with the spent token for 60 seconds; later than that, or with two devices sharing a token, it is refused |
 | `rate_limited` | More than 60 refreshes / 15 min from one IP (offices, schools, NAT) |
 | `unknown_token` | Database reset/restored, or `JWT_SECRET`/DB changed between deploys |
 | `expired` | Device unused for longer than `JWT_REFRESH_EXPIRY` (90d since Nov 2026; was 7d). The sign-in forms then pre-fill that account's email and offer a password reset |

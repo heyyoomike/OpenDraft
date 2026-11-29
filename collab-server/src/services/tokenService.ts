@@ -24,6 +24,14 @@ interface RefreshTokenMatch {
 
 /** 48 random bytes, base64url-encoded — the only shape we ever issue. */
 const REFRESH_TOKEN_PATTERN = /^[A-Za-z0-9_-]{64}$/;
+/**
+ * How long a token spent by a renewal may be presented again. The server spends
+ * it before the client has the reply, so a reload, a closed tab or a dropped
+ * connection in between leaves the client with only the spent one. Refusing it
+ * signed the writer out with a good session still in the database. Kept short:
+ * for this long, a stolen copy of a spent token works too.
+ */
+export const REFRESH_RETRY_GRACE_MS = 60_000;
 /** bcrypt hashes start with `$2`. Only rows issued before tokens were stored
  *  as SHA-256 carry one. */
 const LEGACY_HASH_PATTERN = '$2%';
@@ -40,17 +48,22 @@ function hashRefreshToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+async function findLiveByHash(tokenHash: string): Promise<RefreshTokenMatch | null> {
+  const row = await getDB().get<RefreshTokenMatch>(
+    `SELECT id, user_id, device_id FROM refresh_tokens
+     WHERE token_hash = ? AND revoked = 0 AND expires_at > ?`,
+    [tokenHash, new Date().toISOString()],
+  );
+  return row ?? null;
+}
+
 /** The live (unrevoked, unexpired) row a refresh token belongs to, if any. */
 async function findLiveRefreshToken(token: string): Promise<RefreshTokenMatch | null> {
   if (!REFRESH_TOKEN_PATTERN.test(token)) return null;
   const db = getDB();
   const now = new Date().toISOString();
 
-  const row = await db.get<RefreshTokenMatch>(
-    `SELECT id, user_id, device_id FROM refresh_tokens
-     WHERE token_hash = ? AND revoked = 0 AND expires_at > ?`,
-    [hashRefreshToken(token), now],
-  );
+  const row = await findLiveByHash(hashRefreshToken(token));
   if (row) return row;
 
   // Tokens issued before the switch are bcrypt-hashed and can only be found
@@ -81,14 +94,67 @@ async function claimRefreshToken(id: string): Promise<boolean> {
   return result.changes > 0;
 }
 
+/** Spend a token on a renewal. Only this sets `rotated_at`, so a token revoked
+ *  any other way (sign-out, password change, device removal, an admin) never
+ *  gets a retry. False if something else revoked it first. */
+async function spendRefreshToken(id: string): Promise<boolean> {
+  const result = await getDB().run(
+    'UPDATE refresh_tokens SET revoked = 1, rotated_at = ? WHERE id = ? AND revoked = 0',
+    [new Date().toISOString(), id],
+  );
+  return result.changes > 0;
+}
+
+/**
+ * The token a renewal of `token` hands out. Derived rather than random so that
+ * a retry gets the very same one: the database keeps only hashes, so a random
+ * replacement could not be sent twice, and issuing a second one would mean
+ * cancelling the first, which another tab may just have received. Nobody can
+ * work it out from the old token without the server's secret.
+ */
+function successorToken(token: string): string {
+  return crypto.createHmac('sha512', config.jwtSecret)
+    .update(`opendraft-refresh-successor:${token}`)
+    .digest()
+    .subarray(0, 48)
+    .toString('base64url');
+}
+
+/**
+ * The live replacement for a token a renewal spent moments ago, if any. Null
+ * once the replacement has itself been used (the client did receive it) or
+ * revoked.
+ */
+async function findRetrySuccessor(token: string): Promise<RefreshTokenMatch | null> {
+  if (!REFRESH_TOKEN_PATTERN.test(token)) return null;
+  const now = Date.now();
+  const spent = await getDB().get<{ id: string }>(
+    `SELECT id FROM refresh_tokens
+     WHERE token_hash = ? AND revoked = 1 AND rotated_at > ? AND expires_at > ?`,
+    [hashRefreshToken(token), new Date(now - REFRESH_RETRY_GRACE_MS).toISOString(), new Date(now).toISOString()],
+  );
+  return spent ? findLiveByHash(hashRefreshToken(successorToken(token))) : null;
+}
+
 export async function generateRefreshToken(
   userId: string,
   deviceId: string | null = null,
 ): Promise<{ token: string; expiresAt: string }> {
-  const db = getDB();
   const token = crypto.randomBytes(48).toString('base64url');
+  const expiresAt = await storeRefreshToken(uuidv4(), userId, token, deviceId);
+  return { token, expiresAt };
+}
+
+/** Store a token as live and return when it expires. Does nothing when the row
+ *  `id` already exists. */
+async function storeRefreshToken(
+  id: string,
+  userId: string,
+  token: string,
+  deviceId: string | null,
+): Promise<string> {
+  const db = getDB();
   const tokenHash = hashRefreshToken(token);
-  const id = uuidv4();
   const now = new Date();
 
   // Parse refresh expiry (e.g. '90d' -> 90 days)
@@ -106,11 +172,12 @@ export async function generateRefreshToken(
 
   await db.run(
     `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked, created_at, device_id)
-     VALUES (?, ?, ?, ?, 0, ?, ?)`,
+     VALUES (?, ?, ?, ?, 0, ?, ?)
+     ON CONFLICT (id) DO NOTHING`,
     [id, userId, tokenHash, expiresAt, now.toISOString(), deviceId],
   );
 
-  return { token, expiresAt };
+  return expiresAt;
 }
 
 export function verifyAccessToken(token: string): { sub: string; email: string } | null {
@@ -123,25 +190,42 @@ export function verifyAccessToken(token: string): { sub: string; email: string }
   }
 }
 
-export async function rotateRefreshToken(oldToken: string): Promise<{ accessToken: string; refreshToken: string; userId: string } | null> {
+/**
+ * Exchange a refresh token for a new pair. `retried` is true when the token was
+ * already spent and the client is asking again within the grace period.
+ */
+export async function rotateRefreshToken(
+  oldToken: string,
+): Promise<{ accessToken: string; refreshToken: string; userId: string; retried: boolean } | null> {
   const db = getDB();
+  const refreshToken = successorToken(oldToken);
 
-  const matchedRow = await findLiveRefreshToken(oldToken);
-  if (!matchedRow) return null;
-
-  // Single use: if a concurrent refresh already spent this token, refuse.
-  if (!(await claimRefreshToken(matchedRow.id))) return null;
+  let matchedRow = await findLiveRefreshToken(oldToken);
+  let retried = false;
+  if (matchedRow) {
+    // Store the replacement before spending the old token: stopping between
+    // the two leaves the old one usable rather than nothing. The id comes from
+    // the replacement itself, so a second attempt cannot store it twice. The
+    // device binding carries over, so the new token is still attributable to
+    // the same device for the devices list / revoke.
+    await storeRefreshToken(
+      hashRefreshToken(refreshToken), matchedRow.user_id, refreshToken, matchedRow.device_id,
+    );
+    // Single use: a concurrent refresh that spent it first makes this a retry.
+    if (!(await spendRefreshToken(matchedRow.id))) matchedRow = null;
+  }
+  if (!matchedRow) {
+    matchedRow = await findRetrySuccessor(oldToken);
+    if (!matchedRow) return null;
+    retried = true;
+  }
 
   // Look up user for new access token
   const user = await db.get<{ email: string }>('SELECT email FROM users WHERE id = ?', [matchedRow.user_id]);
   if (!user) return null;
 
-  // Issue new pair, preserving the device binding so the new refresh token
-  // is still attributable to the same device for the devices list / revoke.
   const accessToken = generateAccessToken(matchedRow.user_id, user.email);
-  const { token: refreshToken } = await generateRefreshToken(matchedRow.user_id, matchedRow.device_id);
-
-  return { accessToken, refreshToken, userId: matchedRow.user_id };
+  return { accessToken, refreshToken, userId: matchedRow.user_id, retried };
 }
 
 export async function revokeAllRefreshTokens(userId: string): Promise<void> {
@@ -152,7 +236,9 @@ export async function revokeAllRefreshTokens(userId: string): Promise<void> {
 /** Revoke one refresh token. Returns whose it was (for the audit log), or
  *  null when it was not a live token. */
 export async function revokeRefreshToken(token: string): Promise<{ userId: string; deviceId: string | null } | null> {
-  const row = await findLiveRefreshToken(token);
+  // A client that lost a renewal's reply signs out with the spent token; its
+  // replacement has to go, or the session would outlive the sign-out.
+  const row = (await findLiveRefreshToken(token)) ?? (await findRetrySuccessor(token));
   if (!row) return null;
   if (!(await claimRefreshToken(row.id))) return null;
   return { userId: row.user_id, deviceId: row.device_id };
